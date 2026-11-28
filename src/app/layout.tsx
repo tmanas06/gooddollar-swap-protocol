@@ -13,8 +13,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "G$ Swap",
-  description: "Swap GoodDollar (G$) to XDC, CELO or FUSE",
+  title: "G$ Swap & Bridge",
+  description: "Swap GoodDollar (G$) to XDC, CELO or FUSE and bridge G$ between chains",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

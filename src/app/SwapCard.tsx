@@ -1,22 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type Address, formatUnits, parseUnits } from "viem";
+import { ensureChain, fmt, short, walletFor } from "@/lib/wallet";
+import { CHAINS, type ChainKey } from "@/lib/contracts";
 import {
-  type Address,
-  type EIP1193Provider,
-  type WalletClient,
-  createWalletClient,
-  custom,
-  formatUnits,
-  parseUnits,
-} from "viem";
-import { CHAINS, type ChainCfg, type ChainKey } from "@/lib/contracts";
-import {
-  type Quote,
   type StepStatus,
+  applySlippage,
+  buyGdWithNative,
+  buyStepsFor,
   getBalances,
-  minOut,
   quote,
+  quoteBuyGd,
   quoteStable,
   readableError,
   stableStepsFor,
@@ -25,44 +20,23 @@ import {
   swapStableToNative,
 } from "@/lib/swap";
 
-declare global {
-  interface Window {
-    ethereum?: EIP1193Provider;
-  }
-}
-
-const fmt = (v: bigint, d: number, max = 6) =>
-  Number(formatUnits(v, d)).toLocaleString(undefined, { maximumFractionDigits: max });
-
-const short = (a: string) => `${a.slice(0, 6)}…${a.slice(-4)}`;
-
 const errMsg = readableError;
 
-async function ensureChain(provider: EIP1193Provider, cfg: ChainCfg) {
-  const { chain } = cfg;
-  const hex = `0x${chain.id.toString(16)}` as const;
-  const current = await provider.request({ method: "eth_chainId" });
-  if (Number(current) === chain.id) return;
-  try {
-    await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: hex }] });
-  } catch (e) {
-    if ((e as { code?: number }).code !== 4902) throw e;
-    await provider.request({
-      method: "wallet_addEthereumChain",
-      params: [
-        {
-          chainId: hex,
-          chainName: chain.name,
-          nativeCurrency: chain.nativeCurrency,
-          rpcUrls: [...chain.rpcUrls.default.http],
-          blockExplorerUrls: [chain.blockExplorers!.default.url],
-        },
-      ],
-    });
-  }
-}
-
 const ORDER: ChainKey[] = ["xdc", "celo", "fuse"];
+
+/** sell: G$ -> native. buy: native -> G$. */
+type Dir = "sell" | "buy";
+
+type Q = {
+  key: ChainKey;
+  dir: Dir;
+  amountIn: bigint;
+  out: bigint;
+  mid?: { amount: bigint; symbol: string; decimals: number };
+};
+
+// Native kept back when pressing Max on a buy, so the user can still pay gas.
+const GAS_RESERVE = 10n ** 17n; // 0.1 native
 
 export default function SwapCard() {
   const [chainKey, setChainKey] = useState<ChainKey>("xdc");
@@ -76,21 +50,36 @@ export default function SwapCard() {
     stableOut: bigint; // quoted native for the leftover stable balance
   }>();
   const [activeSteps, setActiveSteps] = useState<"full" | "stable">("full");
+  const [dir, setDir] = useState<Dir>("sell");
   const [amount, setAmount] = useState("");
-  const [lastQuote, setLastQuote] = useState<Quote & { key: ChainKey }>();
+  const [lastQuote, setLastQuote] = useState<Q>();
   const [slippageBps, setSlippageBps] = useState(100);
   const [steps, setSteps] = useState<Record<string, { status: StepStatus; hash?: string }>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [success, setSuccess] = useState<string>();
 
-  const gdIn = useMemo(() => {
+  const inDecimals = dir === "sell" ? cfg.gd.decimals : 18;
+  const outDecimals = dir === "sell" ? 18 : cfg.gd.decimals;
+  const inSymbol = dir === "sell" ? "G$" : cfg.nativeSymbol;
+  const outSymbol = dir === "sell" ? cfg.nativeSymbol : "G$";
+
+  const amountIn = useMemo(() => {
     try {
-      return amount && Number(amount) > 0 ? parseUnits(amount, cfg.gd.decimals) : 0n;
+      return amount && Number(amount) > 0 ? parseUnits(amount, inDecimals) : 0n;
     } catch {
       return 0n;
     }
-  }, [amount, cfg.gd.decimals]);
+  }, [amount, inDecimals]);
+
+  const flip = () => {
+    if (busy) return;
+    setDir((d) => (d === "sell" ? "buy" : "sell"));
+    setAmount("");
+    setSteps({});
+    setError(undefined);
+    setSuccess(undefined);
+  };
 
   const refreshBalances = useCallback(async (key: ChainKey, acc: Address) => {
     try {
@@ -101,9 +90,6 @@ export default function SwapCard() {
       setError(errMsg(e));
     }
   }, []);
-
-  const walletFor = (c: ChainCfg): WalletClient =>
-    createWalletClient({ chain: c.chain, transport: custom(window.ethereum!) });
 
   const connect = async () => {
     setError(undefined);
@@ -160,13 +146,17 @@ export default function SwapCard() {
 
   // Debounced quoting. The quote is only shown while it matches the current input + chain.
   useEffect(() => {
-    if (gdIn === 0n) return;
+    if (amountIn === 0n) return;
     let cancelled = false;
     const t = setTimeout(async () => {
       try {
-        const res = await quote(CHAINS[chainKey], gdIn);
+        const c = CHAINS[chainKey];
+        const res =
+          dir === "sell"
+            ? await quote(c, amountIn).then((r) => ({ out: r.out, mid: r.mid }))
+            : await quoteBuyGd(c, amountIn).then((r) => ({ out: r.gdOut, mid: r.mid }));
         if (!cancelled) {
-          setLastQuote({ ...res, key: chainKey });
+          setLastQuote({ ...res, key: chainKey, dir, amountIn });
           setError(undefined);
         }
       } catch (e) {
@@ -177,14 +167,26 @@ export default function SwapCard() {
       cancelled = true;
       clearTimeout(t);
     };
-  }, [gdIn, chainKey]);
+  }, [amountIn, chainKey, dir]);
 
-  const q = lastQuote && gdIn > 0n && lastQuote.key === chainKey && lastQuote.gdIn === gdIn ? lastQuote : undefined;
-  const quoting = gdIn > 0n && !q && !error;
+  const q =
+    lastQuote && amountIn > 0n && lastQuote.key === chainKey && lastQuote.dir === dir && lastQuote.amountIn === amountIn
+      ? lastQuote
+      : undefined;
+  const quoting = amountIn > 0n && !q && !error;
   const bal = balances?.key === chainKey ? balances : undefined;
-  const insufficient = bal !== undefined && gdIn > bal.gd;
+  const inBalance = bal ? (dir === "sell" ? bal.gd : bal.native) : undefined;
+  const outBalance = bal ? (dir === "sell" ? bal.native : bal.gd) : undefined;
+  const insufficient = inBalance !== undefined && amountIn > inBalance;
   const noGas = bal !== undefined && bal.native === 0n;
-  const stepList = activeSteps === "stable" ? stableStepsFor(cfg) : stepsFor(cfg);
+  const fullSteps = () => (dir === "sell" ? stepsFor(cfg) : buyStepsFor(cfg));
+  const stepList = activeSteps === "stable" ? stableStepsFor(cfg) : fullSteps();
+  // Reserve route applies slippage on both legs.
+  const minReceived = q
+    ? cfg.route.kind === "reserve-v3"
+      ? applySlippage(applySlippage(q.out, slippageBps), slippageBps)
+      : applySlippage(q.out, slippageBps)
+    : 0n;
   const stableSym = cfg.route.kind === "reserve-v3" ? cfg.route.stable.symbol : "";
   const stableDec = cfg.route.kind === "reserve-v3" ? cfg.route.stable.decimals : 18;
   // Leftover stable from an interrupted G$ swap (ignore dust below 0.01).
@@ -197,7 +199,7 @@ export default function SwapCard() {
     setError(undefined);
     setSuccess(undefined);
     setActiveSteps(mode);
-    const list = mode === "stable" ? stableStepsFor(cfg) : stepsFor(cfg);
+    const list = mode === "stable" ? stableStepsFor(cfg) : fullSteps();
     setSteps(Object.fromEntries(list.map((s) => [s.id, { status: "pending" as StepStatus }])));
     let currentStep: string | undefined;
     const onProgress = (id: string, status: StepStatus, hash?: `0x${string}`) => {
@@ -210,10 +212,16 @@ export default function SwapCard() {
       if (mode === "stable") {
         const out = await swapStableToNative({ cfg, wallet, account, amount: leftover, slippageBps, onProgress });
         setSuccess(`Swapped ${fmt(leftover, stableDec, 4)} ${stableSym} for ~${fmt(out, 18, 4)} ${cfg.nativeSymbol}`);
-      } else {
-        const out = await swapGdToNative({ cfg, wallet, account, gdIn, slippageBps, onProgress });
+      } else if (dir === "sell") {
+        const out = await swapGdToNative({ cfg, wallet, account, gdIn: amountIn, slippageBps, onProgress });
         setSuccess(
-          `Swapped ${fmt(gdIn, cfg.gd.decimals, 2)} G$ for ~${fmt(out, 18, 4)} ${cfg.nativeSymbol} on ${cfg.chain.name}`,
+          `Swapped ${fmt(amountIn, cfg.gd.decimals, 2)} G$ for ~${fmt(out, 18, 4)} ${cfg.nativeSymbol} on ${cfg.chain.name}`,
+        );
+        setAmount("");
+      } else {
+        const got = await buyGdWithNative({ cfg, wallet, account, nativeIn: amountIn, slippageBps, onProgress });
+        setSuccess(
+          `Swapped ${fmt(amountIn, 18, 4)} ${cfg.nativeSymbol} for ${fmt(got, cfg.gd.decimals, 2)} G$ on ${cfg.chain.name}`,
         );
         setAmount("");
       }
@@ -226,25 +234,30 @@ export default function SwapCard() {
     }
   };
 
-  const rate = q && q.gdIn > 0n ? Number(formatUnits(q.out, 18)) / Number(formatUnits(q.gdIn, cfg.gd.decimals)) : undefined;
+  const rate = q ? Number(formatUnits(q.out, outDecimals)) / Number(formatUnits(q.amountIn, inDecimals)) : undefined;
 
   let cta = "Swap";
   if (!account) cta = "Connect wallet";
   else if (!bal) cta = "Loading balance…";
-  else if (gdIn === 0n) cta = "Enter an amount";
-  else if (insufficient) cta = "Insufficient G$ balance";
+  else if (amountIn === 0n) cta = "Enter an amount";
+  else if (insufficient) cta = `Insufficient ${inSymbol} balance`;
   else if (noGas) cta = `Need ${cfg.nativeSymbol} for gas`;
   else if (quoting || !q) cta = "Fetching quote…";
   else if (busy) cta = "Swapping…";
 
-  const disabled = account ? busy || !bal || quoting || !q || gdIn === 0n || insufficient || noGas : false;
+  const disabled = account ? busy || !bal || quoting || !q || amountIn === 0n || insufficient || noGas : false;
+  const setMax = () => {
+    if (inBalance === undefined) return;
+    const max = dir === "sell" ? inBalance : inBalance > GAS_RESERVE ? inBalance - GAS_RESERVE : 0n;
+    setAmount(formatUnits(max, inDecimals));
+  };
   const explorer = cfg.chain.blockExplorers!.default.url;
 
   return (
     <div className="w-full max-w-md">
       <div className="mb-4 flex items-center justify-between">
         <h1 className="text-xl font-semibold tracking-tight">
-          G$ → {cfg.nativeSymbol}
+          {inSymbol} → {outSymbol}
         </h1>
         {account ? (
           <span className="rounded-full border border-[var(--line)] px-3 py-1 font-mono text-sm">{short(account)}</span>
@@ -298,13 +311,9 @@ export default function SwapCard() {
         <div className="rounded-2xl bg-[var(--field)] p-4">
           <div className="flex justify-between text-sm text-[var(--muted)]">
             <span>You pay</span>
-            {bal && (
-              <button
-                className="hover:text-[var(--fg)]"
-                onClick={() => setAmount(formatUnits(bal.gd, cfg.gd.decimals))}
-                disabled={busy}
-              >
-                Balance: {fmt(bal.gd, cfg.gd.decimals, 2)} · Max
+            {inBalance !== undefined && (
+              <button className="hover:text-[var(--fg)]" onClick={setMax} disabled={busy}>
+                Balance: {fmt(inBalance, inDecimals, dir === "sell" ? 2 : 4)} · Max
               </button>
             )}
           </div>
@@ -316,26 +325,36 @@ export default function SwapCard() {
               disabled={busy}
               onChange={(e) => {
                 const v = e.target.value.replace(",", ".");
-                if (new RegExp(`^\\d*\\.?\\d{0,${cfg.gd.decimals}}$`).test(v)) setAmount(v);
+                if (new RegExp(`^\\d*\\.?\\d{0,${inDecimals}}$`).test(v)) setAmount(v);
               }}
               className="min-w-0 flex-1 bg-transparent text-3xl outline-none placeholder:text-[var(--muted)]"
             />
-            <span className="rounded-full bg-[var(--card)] px-3 py-1 font-medium">G$</span>
+            <span className="rounded-full bg-[var(--card)] px-3 py-1 font-medium">{inSymbol}</span>
           </div>
         </div>
 
-        <div className="my-1 flex justify-center text-[var(--muted)]">↓</div>
+        <div className="-my-2 flex justify-center">
+          <button
+            onClick={flip}
+            disabled={busy}
+            aria-label="Reverse swap direction"
+            title="Reverse swap direction"
+            className="relative z-10 flex h-9 w-9 items-center justify-center rounded-xl border-4 border-[var(--card)] bg-[var(--field)] text-[var(--muted)] transition hover:text-[var(--fg)] disabled:opacity-40"
+          >
+            ⇅
+          </button>
+        </div>
 
         <div className="rounded-2xl bg-[var(--field)] p-4">
           <div className="flex justify-between text-sm text-[var(--muted)]">
             <span>You receive (estimated)</span>
-            {bal && <span>Balance: {fmt(bal.native, 18, 4)}</span>}
+            {outBalance !== undefined && <span>Balance: {fmt(outBalance, outDecimals, dir === "sell" ? 4 : 2)}</span>}
           </div>
           <div className="mt-2 flex items-center gap-3">
             <span className={`min-w-0 flex-1 truncate text-3xl ${quoting ? "opacity-50" : ""}`}>
-              {q ? fmt(q.out, 18, 6) : "0"}
+              {q ? fmt(q.out, outDecimals, dir === "sell" ? 6 : 2) : "0"}
             </span>
-            <span className="rounded-full bg-[var(--card)] px-3 py-1 font-medium">{cfg.nativeSymbol}</span>
+            <span className="rounded-full bg-[var(--card)] px-3 py-1 font-medium">{outSymbol}</span>
           </div>
         </div>
 
@@ -344,21 +363,23 @@ export default function SwapCard() {
             <div className="flex justify-between">
               <dt>Rate</dt>
               <dd>
-                1 G$ ≈ {rate?.toPrecision(4)} {cfg.nativeSymbol}
+                1 {inSymbol} ≈ {rate?.toPrecision(4)} {outSymbol}
               </dd>
             </div>
             <div className="flex justify-between gap-4">
               <dt>Route</dt>
               <dd className="text-right">
                 {q.mid
-                  ? `G$ → ${fmt(q.mid.amount, q.mid.decimals, 4)} ${q.mid.symbol} → ${cfg.nativeSymbol}`
-                  : cfg.routeLabel}
+                  ? `${inSymbol} → ${fmt(q.mid.amount, q.mid.decimals, 4)} ${q.mid.symbol} → ${outSymbol}`
+                  : cfg.route.kind === "v2"
+                    ? `${inSymbol} → ${outSymbol} (${cfg.route.dexName})`
+                    : cfg.routeLabel}
               </dd>
             </div>
             <div className="flex justify-between">
               <dt>Minimum received</dt>
               <dd>
-                {fmt(minOut(cfg, q, slippageBps), 18, 6)} {cfg.nativeSymbol}
+                {fmt(minReceived, outDecimals, dir === "sell" ? 6 : 2)} {outSymbol}
               </dd>
             </div>
           </dl>
@@ -419,8 +440,12 @@ export default function SwapCard() {
 
       <p className="mt-4 px-2 text-center text-xs text-[var(--muted)]">
         {cfg.route.kind === "reserve-v3"
-          ? `Swaps G$ via the GoodDollar reserve, then ${cfg.route.stable.symbol} → ${cfg.nativeSymbol} on Uniswap v3. Up to 4 wallet confirmations.`
-          : `Swaps G$ → ${cfg.nativeSymbol} on ${cfg.route.dexName}. Up to 2 wallet confirmations.`}{" "}
+          ? dir === "sell"
+            ? `Swaps G$ via the GoodDollar reserve, then ${cfg.route.stable.symbol} → ${cfg.nativeSymbol} on Uniswap v3. Up to 4 wallet confirmations.`
+            : `Swaps ${cfg.nativeSymbol} → ${cfg.route.stable.symbol} on Uniswap v3, then buys G$ from the GoodDollar reserve. Up to ${cfg.route.unwrap ? 3 : 4} wallet confirmations.`
+          : dir === "sell"
+            ? `Swaps G$ → ${cfg.nativeSymbol} on ${cfg.route.dexName}. Up to 2 wallet confirmations.`
+            : `Swaps ${cfg.nativeSymbol} → G$ on ${cfg.route.dexName}. 1 wallet confirmation.`}{" "}
         You need a little {cfg.nativeSymbol} for gas.
       </p>
     </div>

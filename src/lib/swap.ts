@@ -173,7 +173,10 @@ const isAllowanceError = (e: unknown) =>
   /allowance|STF|TRANSFER_FROM_FAILED|insufficient/i.test(String((e as { message?: string })?.message ?? e));
 
 /** Simulate, send, wait. Simulation surfaces revert reasons before the wallet prompt. */
-async function send(ctx: Ctx, step: string, call: Parameters<ChainCfg["client"]["simulateContract"]>[0]) {
+type SimArgs = Parameters<ChainCfg["client"]["simulateContract"]>[0];
+// Loosely typed on purpose: callers pass {address, abi, functionName, args, value?}; viem validates at runtime.
+async function send(ctx: Ctx, step: string, callIn: object) {
+  const call = callIn as SimArgs;
   const { cfg, wallet, account, onProgress } = ctx;
   onProgress(step, "active");
   // Retry simulation briefly if a lagging RPC node hasn't seen a just-confirmed approval/transfer.
@@ -302,4 +305,134 @@ export async function swapGdToNative(opts: {
   }
   const r = cfg.route;
   return r.kind === "v2" ? swapV2(ctx, r, gdIn, slippageBps) : swapReserveV3(ctx, r, gdIn, slippageBps);
+}
+
+// ---------- reverse direction: native -> G$ (used for native-coin bridging) ----------
+
+export type BuyQuote = {
+  nativeIn: bigint;
+  gdOut: bigint; // G$ decimals of this chain
+  mid?: { amount: bigint; symbol: string; decimals: number };
+  fee?: number;
+};
+
+async function quoteNativeToStable(cfg: ChainCfg, r: ReserveV3Route, amountIn: bigint) {
+  const results = await Promise.all(
+    r.fees.map((fee) =>
+      cfg.client
+        .simulateContract({
+          address: r.quoter,
+          abi: quoterAbi,
+          functionName: "quoteExactInputSingle",
+          args: [{ tokenIn: r.nativeToken, tokenOut: r.stable.address, amountIn, fee, sqrtPriceLimitX96: 0n }],
+        })
+        .then((x) => ({ fee, out: x.result[0] }))
+        .catch(() => ({ fee, out: 0n })),
+    ),
+  );
+  const best = results.reduce((a, b) => (b.out > a.out ? b : a));
+  if (best.out === 0n) throw new Error(`No ${cfg.nativeSymbol} → ${r.stable.symbol} liquidity`);
+  return best;
+}
+
+const quoteStableToGd = (cfg: ChainCfg, r: ReserveV3Route, stableIn: bigint) =>
+  cfg.client.readContract({
+    address: r.broker,
+    abi: brokerAbi,
+    functionName: "getAmountOut",
+    args: [r.exchangeProvider, r.exchangeId, r.stable.address, cfg.gd.address, stableIn],
+  });
+
+export async function quoteBuyGd(cfg: ChainCfg, nativeIn: bigint): Promise<BuyQuote> {
+  const r = cfg.route;
+  if (r.kind === "v2") {
+    const amounts = await cfg.client.readContract({
+      address: r.router,
+      abi: v2RouterAbi,
+      functionName: "getAmountsOut",
+      args: [nativeIn, [...r.path].reverse()],
+    });
+    return { nativeIn, gdOut: amounts[amounts.length - 1] };
+  }
+  const { fee, out } = await quoteNativeToStable(cfg, r, nativeIn);
+  const gdOut = await quoteStableToGd(cfg, r, out);
+  return { nativeIn, gdOut, fee, mid: { amount: out, symbol: r.stable.symbol, decimals: r.stable.decimals } };
+}
+
+export function buyStepsFor(cfg: ChainCfg): Step[] {
+  const r = cfg.route;
+  if (r.kind === "v2") return [{ id: "buyGd", label: `Swap ${cfg.nativeSymbol} → G$ (${r.dexName})` }];
+  return [
+    // CELO is an ERC20 and must be approved; XDC is sent as msg.value and wrapped by the router.
+    ...(r.unwrap ? [] : [{ id: "approveNativeIn", label: `Approve ${cfg.nativeSymbol} for Uniswap` }]),
+    { id: "swapNativeIn", label: `Swap ${cfg.nativeSymbol} → ${r.stable.symbol} (Uniswap v3)` },
+    { id: "approveStableIn", label: `Approve ${r.stable.symbol} for GoodReserve` },
+    { id: "buyGd", label: `Buy G$ with ${r.stable.symbol} (GoodReserve)` },
+  ];
+}
+
+/** Buy G$ with the chain's native coin. Returns the G$ actually received. */
+export async function buyGdWithNative(opts: {
+  cfg: ChainCfg;
+  wallet: WalletClient;
+  account: Address;
+  nativeIn: bigint;
+  slippageBps: number;
+  onProgress: Progress;
+}): Promise<bigint> {
+  const { cfg, nativeIn, slippageBps: bps, ...rest } = opts;
+  const ctx: Ctx = { cfg, ...rest };
+  const { account } = ctx;
+  const r = cfg.route;
+  const gdBefore = await balanceOf(cfg, cfg.gd.address, account);
+
+  if (r.kind === "v2") {
+    const out = (await quoteBuyGd(cfg, nativeIn)).gdOut;
+    await send(ctx, "buyGd", {
+      address: r.router,
+      abi: v2RouterAbi,
+      functionName: "swapExactETHForTokens",
+      args: [applySlippage(out, bps), [...r.path].reverse(), account, deadline()],
+      value: nativeIn,
+    });
+  } else {
+    // 1) native -> stable on Uniswap v3
+    const { fee, out } = await quoteNativeToStable(cfg, r, nativeIn);
+    const stableBefore = await balanceOf(cfg, r.stable.address, account);
+    if (!r.unwrap) await ensureAllowance(ctx, r.nativeToken, r.router, nativeIn, "approveNativeIn");
+    await send(ctx, "swapNativeIn", {
+      address: r.router,
+      abi: routerAbi,
+      functionName: "exactInputSingle",
+      args: [
+        {
+          tokenIn: r.nativeToken,
+          tokenOut: r.stable.address,
+          fee,
+          recipient: account,
+          amountIn: nativeIn,
+          amountOutMinimum: applySlippage(out, bps),
+          sqrtPriceLimitX96: 0n,
+        },
+      ],
+      // Wrapped-native chains (XDC): pay with msg.value; the router wraps it to WXDC.
+      ...(r.unwrap ? { value: nativeIn } : {}),
+    });
+    const stableIn = (await balanceOf(cfg, r.stable.address, account)) - stableBefore;
+    if (stableIn <= 0n) throw new Error(`No ${r.stable.symbol} received`);
+
+    // 2) stable -> G$ through the GoodDollar reserve
+    await ensureAllowance(ctx, r.stable.address, r.broker, stableIn, "approveStableIn");
+    const gdExpected = await quoteStableToGd(cfg, r, stableIn);
+    await send(ctx, "buyGd", {
+      address: r.broker,
+      abi: brokerAbi,
+      functionName: "swapIn",
+      args: [r.exchangeProvider, r.exchangeId, r.stable.address, cfg.gd.address, stableIn, applySlippage(gdExpected, bps)],
+    });
+  }
+
+  const got = (await balanceOf(cfg, cfg.gd.address, account)) - gdBefore;
+  if (got <= 0n) throw new Error("No G$ received from the buy");
+  return got;
 }

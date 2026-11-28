@@ -147,4 +147,22 @@ export const routerAbi = parseAbi([
 export const v2RouterAbi = parseAbi([
   "function getAmountsOut(uint256 amountIn, address[] path) view returns (uint256[])",
   "function swapExactTokensForETH(uint256 amountIn, uint256 amountOutMin, address[] path, address to, uint256 deadline) returns (uint256[])",
+  "function swapExactETHForTokens(uint256 amountOutMin, address[] path, address to, uint256 deadline) payable returns (uint256[])",
+]);
+
+/*
+ * GoodDollar MessagePassingBridge (burn on source, mint on target, via LayerZero).
+ * Same proxy address on XDC, Celo and Fuse; trusted remotes verified on-chain.
+ * Source: GoodDollar/GoodBridge packages/bridge-contracts/release/mpb.json + deployment.json.
+ */
+export const GD_BRIDGE = "0xa3247276DbCC76Dd7705273f766eB3E8a5ecF4a5" as const;
+
+export const bridgeAbi = parseAbi([
+  "function bridgeToWithLz(address target, uint256 targetChainId, uint256 amount, bytes adapterParams) payable",
+  "function estimateSendFee(uint16 dstChainId, address fromAddress, address toAddress, uint256 normalizedAmount, bool useZro, bytes adapterParams) view returns (uint256 nativeFee, uint256 zroFee)",
+  "function lzChainIdsMapping(uint256 chainId) view returns (uint16)",
+  "function canBridge(address from, uint256 amount) view returns (bool isWithinLimit, string reason)",
+  "function bridgeFees() view returns (uint256 minFee, uint256 maxFee, uint256 fee)",
+  "function isClosed() view returns (bool)",
+  "event BridgeRequest(address indexed from, address indexed to, uint256 targetChainId, uint256 normalizedAmount, uint256 timestamp, uint8 bridge, uint256 indexed id)",
 ]);
