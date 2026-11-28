@@ -38,7 +38,12 @@ type FullQuote = {
   buy?: BuyQuote; // native mode: native -> G$ on source
   bridge: BridgeQuote; // G$ source -> G$ destination
   sell?: Quote; // native mode: G$ -> native on destination
+  valueNative?: bigint; // what's being sent, valued in source native (to compare against the LZ fee)
 };
+
+// Warn when the LayerZero fee is a large share of what's sent; block (unless acknowledged) when it exceeds it.
+const FEE_WARN_PCT = 20;
+const FEE_TARGET_PCT = 10n; // suggest an amount that keeps the fee at or below this
 
 function ChainSelect({
   value,
@@ -94,6 +99,7 @@ export default function BridgeCard() {
     thenSell: boolean; // native mode: swap arrived G$ -> native on destination
   }>();
   const [done, setDone] = useState<string>();
+  const [feeAcceptedFor, setFeeAcceptedFor] = useState<string>();
   const abortRef = useRef<AbortController | null>(null);
 
   const inDecimals = asset === "gd" ? src.gd.decimals : 18;
@@ -177,8 +183,10 @@ export default function BridgeCard() {
         const gdIn = buy ? buy.gdOut : amountIn;
         const bridge = await quoteBridge(s, d, account ?? quoteAddr, quoteAddr, gdIn);
         const sell = asset === "native" && bridge.received > 0n ? await quoteSell(d, bridge.received) : undefined;
+        const valueNative =
+          asset === "native" ? amountIn : await quoteSell(s, amountIn).then((r) => r.out, () => undefined);
         if (!cancelled) {
-          setLastQuote({ id: quoteId, buy, bridge, sell });
+          setLastQuote({ id: quoteId, buy, bridge, sell, valueNative });
           setError(undefined);
         }
       } catch (e) {
@@ -203,6 +211,16 @@ export default function BridgeCard() {
     b !== undefined && (asset === "gd" ? amountIn > b.gd : amountIn + lzWithBuffer + GAS_RESERVE[srcKey] > b.native);
   const noGasForLz = asset === "gd" && b !== undefined && q !== undefined && b.native < lzWithBuffer;
   const maxNative = b ? b.native - lzWithBuffer - GAS_RESERVE[srcKey] : 0n;
+
+  // LayerZero fee vs. value sent (both in source native).
+  const valueNative = q?.valueNative;
+  const feePct =
+    q && valueNative && valueNative > 0n ? Number((q.bridge.lzFee * 10_000n) / valueNative) / 100 : undefined;
+  const feeTooHigh = feePct !== undefined && feePct >= 100;
+  const feeAccepted = feeAcceptedFor === quoteId;
+  // Amount (in input units) at which the fee drops to FEE_TARGET_PCT of what's sent.
+  const suggestedAmount =
+    q && valueNative && valueNative > 0n ? (amountIn * q.bridge.lzFee * (100n / FEE_TARGET_PCT)) / valueNative : undefined;
 
   const setMax = () => {
     if (!b) return;
@@ -349,10 +367,19 @@ export default function BridgeCard() {
         ? `Insufficient G$ on ${name(srcKey)}`
         : `Need ${src.nativeSymbol} for amount + ~${fmt(lzWithBuffer, 18, 2)} fee + gas`;
   else if (noGasForLz) cta = `Need ~${fmt(lzWithBuffer, 18, 2)} ${src.nativeSymbol} for fees`;
+  else if (feeTooHigh && !feeAccepted) cta = "Fee is more than you're sending";
   else if (busy) cta = "Bridging…";
   else cta = asset === "native" ? `Bridge ${src.nativeSymbol} → ${dst.nativeSymbol}` : "Bridge G$";
   const disabled = account
-    ? busy || !b || amountIn === 0n || recipientInvalid || !q || !q.bridge.ok || insufficient || noGasForLz
+    ? busy ||
+      !b ||
+      amountIn === 0n ||
+      recipientInvalid ||
+      !q ||
+      !q.bridge.ok ||
+      insufficient ||
+      noGasForLz ||
+      (feeTooHigh && !feeAccepted)
     : false;
 
   return (
@@ -487,7 +514,8 @@ export default function BridgeCard() {
               <dt>LayerZero fee</dt>
               <dd>
                 ~{fmt(q.bridge.lzFee, 18, 3)} {src.nativeSymbol}
-                {asset === "native" && " (on top of amount)"}
+                {feePct !== undefined && ` (${feePct >= 1000 ? ">1000" : feePct.toFixed(feePct < 10 ? 1 : 0)}% of amount)`}
+                {asset === "native" && " on top"}
               </dd>
             </div>
             <div className="flex justify-between">
@@ -495,6 +523,46 @@ export default function BridgeCard() {
               <dd>usually 2–10 min</dd>
             </div>
           </dl>
+        )}
+
+        {q && feePct !== undefined && feePct >= FEE_WARN_PCT && (
+          <div
+            className={`mt-3 rounded-xl p-3 text-sm ${
+              feeTooHigh ? "bg-red-500/10 text-red-700 dark:text-red-400" : "bg-amber-500/10 text-amber-800 dark:text-amber-300"
+            }`}
+          >
+            <p>
+              {feeTooHigh ? (
+                <>
+                  The LayerZero fee (~{fmt(q.bridge.lzFee, 18, 2)} {src.nativeSymbol}) is worth{" "}
+                  <b>more than what you&apos;re sending</b>. It&apos;s a flat per-transfer fee, so small amounts lose money.
+                </>
+              ) : (
+                <>
+                  The LayerZero fee is <b>~{feePct.toFixed(0)}%</b> of what you&apos;re sending. It&apos;s a flat
+                  per-transfer fee, so larger amounts are much cheaper proportionally.
+                </>
+              )}
+              {suggestedAmount !== undefined && suggestedAmount > amountIn && (
+                <>
+                  {" "}
+                  Send at least ~{fmt(suggestedAmount, inDecimals, asset === "gd" ? 0 : 2)}{" "}
+                  {asset === "gd" ? "G$" : src.nativeSymbol} to keep it under {FEE_TARGET_PCT.toString()}%.
+                </>
+              )}
+            </p>
+            {feeTooHigh && (
+              <label className="mt-2 flex items-center gap-2 text-xs">
+                <input
+                  type="checkbox"
+                  checked={feeAccepted}
+                  disabled={busy}
+                  onChange={(e) => setFeeAcceptedFor(e.target.checked ? quoteId : undefined)}
+                />
+                I understand, bridge anyway
+              </label>
+            )}
+          </div>
         )}
 
         {asset === "native" && (
